@@ -91,10 +91,10 @@ _ROW_PATTERN_MD = re.compile(
 )
 
 _MINFIN_URLS = {
-    "raiffeisen": "https://minfin.com.ua/company/aval/currency/",
-    "sense":      "https://minfin.com.ua/company/alfa-bank/currency/",
-    "pumb":       "https://minfin.com.ua/company/pumb/currency/",
-    "otp":        "https://minfin.com.ua/company/otp-bank/currency/",
+    "raiffeisen": "https://minfin.com.ua/company/aval/currency/online/",
+    "sense":      "https://minfin.com.ua/company/alfa-bank/currency/online/",
+    "pumb":       "https://minfin.com.ua/company/pumb/currency/online/",
+    "otp":        "https://minfin.com.ua/company/otp-bank/currency/online/",
 }
 
 

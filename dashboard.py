@@ -1,9 +1,8 @@
 """
 Генератор HTML-дашборду для FX-tracker.
 
-- "Куди йти зараз": 4 картки (USD мої / USD усі / EUR мої / EUR усі).
-- "Усі курси": одна таблиця, USD і EUR візуально розділені.
-- Графіки USD/EUR з перемикачем "мої / усі" і спільним перемикачем періоду.
+- "Стан ринку (база — Monobank)": сигнали USD/UAH і EUR/UAH + картки USD→EUR та EUR→USD.
+- "Історія курсів": графіки USD/EUR з перемикачем "мої / усі" і спільним перемикачем періоду.
 
 Запуск: python dashboard.py
 """
@@ -16,7 +15,8 @@ import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-from analyzer import analyze
+from analyzer import analyze, percentile_rank
+from storage import history as storage_history
 
 DB_PATH = Path(__file__).parent / "fx.db"
 OUT_PATH = Path(__file__).parent / "dashboard" / "index.html"
@@ -56,51 +56,75 @@ def fetch_history(days=HISTORY_DAYS):
     return out
 
 
-def latest_matrix():
+def _last_row(conn, source, pair):
+    return conn.execute(
+        "SELECT buy, sell FROM rates WHERE source=? AND pair=? "
+        "ORDER BY ts DESC LIMIT 1;", (source, pair),
+    ).fetchone()
+
+
+def _timing(values, current, good_when_low):
+    """Де поточна ціна у 30-денному діапазоні і чи вигідний момент."""
+    if current is None or len(values) < 5:
+        return {"verdict": "insufficient_data", "pct": None, "lo": None, "hi": None, "current": current}
+    pct = percentile_rank(values, current)
+    low, high = pct <= 25, pct >= 75
+    if good_when_low:
+        verdict = "good" if low else "bad" if high else "neutral"
+    else:
+        verdict = "good" if high else "bad" if low else "neutral"
+    return {"verdict": verdict, "pct": pct, "lo": min(values), "hi": max(values), "current": current}
+
+
+def cross_data():
+    """
+    USD->EUR і EUR->USD в Monobank: напряму (пара EUR/USD) або через гривню.
+      напряму:      ask = sell, bid = buy
+      через гривню: USD->UAH->EUR: ask = EUR/UAH sell / USD/UAH buy
+                    EUR->UAH->USD: bid = EUR/UAH buy  / USD/UAH sell
+    Ціна 1 EUR у доларах. Для USD->EUR менше = краще, для EUR->USD більше = краще.
+    """
     conn = _conn()
-    out = {"USD/UAH": {}, "EUR/UAH": {}, "EUR/USD": {}}
-    latest_ts = 0
-    for pair in ["USD/UAH", "EUR/UAH", "EUR/USD"]:
-        for src in ALL_BANKS:
-            row = conn.execute(
-                "SELECT ts,buy,sell FROM rates WHERE source=? AND pair=? "
-                "ORDER BY ts DESC LIMIT 1;", (src, pair),
-            ).fetchone()
-            if row:
-                out[pair][src] = {"buy": row["buy"], "sell": row["sell"]}
-                latest_ts = max(latest_ts, row["ts"])
+    x = _last_row(conn, "monobank", "EUR/USD")
+    usd = _last_row(conn, "monobank", "USD/UAH")
+    eur = _last_row(conn, "monobank", "EUR/UAH")
     conn.close()
-    out["ts"] = datetime.fromtimestamp(latest_ts).strftime("%Y-%m-%d %H:%M") if latest_ts else "—"
+
+    out = {"available": False}
+    if not (x and x["buy"] and x["sell"]):
+        return out
+    direct_bid, direct_ask = x["buy"], x["sell"]
+    via_bid = via_ask = None
+    if usd and eur and usd["buy"] and usd["sell"] and eur["buy"] and eur["sell"]:
+        via_bid = eur["buy"] / usd["sell"]
+        via_ask = eur["sell"] / usd["buy"]
+
+    rows = storage_history("monobank", "EUR/USD", 30)
+    asks = [r["sell"] for r in rows if r["sell"] is not None]
+    bids = [r["buy"] for r in rows if r["buy"] is not None]
+
+    def per1000_usd(ask):   # скільки EUR за $1000
+        return round(1000 / ask, 2)
+
+    def per1000_eur(bid):   # скільки USD за EUR1000
+        return round(1000 * bid, 2)
+
+    out.update({
+        "available": True,
+        "usd_to_eur": {
+            "direct": per1000_usd(direct_ask),
+            "via_uah": per1000_usd(via_ask) if via_ask else None,
+            "price": round(direct_ask, 5),
+            "timing": _timing(asks, direct_ask, good_when_low=True),
+        },
+        "eur_to_usd": {
+            "direct": per1000_eur(direct_bid),
+            "via_uah": per1000_eur(via_bid) if via_bid else None,
+            "price": round(direct_bid, 5),
+            "timing": _timing(bids, direct_bid, good_when_low=False),
+        },
+    })
     return out
-
-
-def _best_among(pair, banks):
-    conn = _conn()
-    buys, sells = [], []
-    for src in banks:
-        row = conn.execute(
-            "SELECT buy,sell FROM rates WHERE source=? AND pair=? "
-            "ORDER BY ts DESC LIMIT 1;", (src, pair),
-        ).fetchone()
-        if row:
-            if row["buy"] is not None:
-                buys.append((src, row["buy"]))
-            if row["sell"] is not None:
-                sells.append((src, row["sell"]))
-    conn.close()
-    bs = max(buys, key=lambda x: x[1]) if buys else None
-    bb = min(sells, key=lambda x: x[1]) if sells else None
-    ws = min(buys, key=lambda x: x[1]) if buys else None
-    wb = max(sells, key=lambda x: x[1]) if sells else None
-    return {
-        "best_sell": bs, "best_buy": bb,
-        "sell_diff": round(bs[1] - ws[1], 4) if bs and ws else 0,
-        "buy_diff": round(wb[1] - bb[1], 4) if bb and wb else 0,
-    }
-
-
-def best_banks_data():
-    return [{"pair": p, "my": _best_among(p, MY_BANKS), "all": _best_among(p, ALL_BANKS)} for p in PAIRS]
 
 
 def signals_data():
@@ -119,8 +143,8 @@ def build_data():
     return {
         "generated_at_local": (datetime.now(timezone.utc) + timedelta(hours=3)).strftime("%d %b %Y, %H:%M"),
         "my_banks": MY_BANKS, "new_banks": NEW_BANKS,
-        "matrix": latest_matrix(), "signals": signals_data(),
-        "best_banks": best_banks_data(), "history": fetch_history(),
+        "signals": signals_data(), "cross": cross_data(),
+        "history": fetch_history(),
     }
 
 
@@ -148,39 +172,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     color:var(--muted);margin:0 0 10px 0; }
   .card{ background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px; }
 
-  .hero-grid{ display:grid;grid-template-columns:repeat(4,1fr);gap:12px; }
-  @media (max-width:860px){ .hero-grid{ grid-template-columns:1fr 1fr; } }
-  @media (max-width:480px){ .hero-grid{ grid-template-columns:1fr; } }
-  .hero-card{ padding:14px; }
-  .hero-tag{ font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;
-    color:var(--faint);margin-bottom:2px; }
-  .hero-pair{ font-size:15px;font-weight:700;letter-spacing:-0.01em;margin-bottom:12px; }
-  .hero-row{ margin-bottom:10px; }
-  .hero-row:last-child{ margin-bottom:0; }
-  .hero-label{ font-size:11px;color:var(--muted); }
-  .hero-bank{ font-size:17px;font-weight:600;letter-spacing:-0.01em; }
-  .hero-bank .rate{ font-variant-numeric:tabular-nums;font-weight:500;color:var(--muted);font-size:14px; }
-  .hero-savings{ font-size:10px;color:var(--positive);font-variant-numeric:tabular-nums;margin-top:1px; }
-  .hero-hint{ font-size:11px;color:var(--muted);margin-top:10px;padding:8px 10px;
-    background:var(--positive-bg);border-radius:6px; }
-
-  table.matrix{ width:100%;border-collapse:separate;border-spacing:0; }
-  table.matrix th,table.matrix td{ padding:9px 10px;text-align:left;
-    border-bottom:1px solid var(--border);font-size:13px; }
-  table.matrix th{ font-weight:500;color:var(--muted);font-size:11px;
-    text-transform:uppercase;letter-spacing:0.05em;background:var(--neutral-bg); }
-  table.matrix td.num{ font-variant-numeric:tabular-nums;text-align:right; }
-  table.matrix .usd-col{ background:var(--usd-bg);border-right:2px solid var(--border); }
-  table.matrix .eur-col{ background:var(--eur-bg); }
-  table.matrix tr:last-child td{ border-bottom:none; }
-  .bank-name{ font-weight:500; }
-  .pair-head .sub{ display:block;font-weight:400;font-size:10px;color:var(--faint);
-    text-transform:none;letter-spacing:0;margin-top:1px; }
-  .best{ color:var(--positive);font-weight:600; }
-  .sep-row td{ background:var(--neutral-bg);font-size:10px;color:var(--faint);
-    text-transform:uppercase;letter-spacing:0.05em;padding:4px 10px; }
-  .new-bank td.bank-name{ color:var(--muted); }
-
   .grid-2{ display:grid;grid-template-columns:1fr 1fr;gap:12px; }
   @media (max-width:760px){ .grid-2{ grid-template-columns:1fr; } }
   .signal-pair{ font-size:12px;font-weight:600;color:var(--muted);letter-spacing:0.05em; }
@@ -190,7 +181,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin:6px 0 10px; }
   .status-buy_fx,.status-sell_fx{ background:var(--positive-bg);color:var(--positive); }
   .status-hold{ background:var(--warning-bg);color:var(--warning); }
-  .status-insufficient_data{ background:var(--neutral-bg);color:var(--muted); }
+  .status-insufficient_data,.status-neutral{ background:var(--neutral-bg);color:var(--muted); }
+  .status-good{ background:var(--positive-bg);color:var(--positive); }
+  .status-bad{ background:var(--warning-bg);color:var(--warning); }
+  .signal-rate .per{ font-size:12px;font-weight:400;color:var(--faint);letter-spacing:0; }
+  .signal-note p{ margin:0 0 4px 0; }
+  .best{ color:var(--positive);font-weight:600; }
   .signal-note{ font-size:12px;color:var(--muted);margin-bottom:12px; }
   .range-bar-labels{ display:flex;justify-content:space-between;font-size:10px;color:var(--faint);margin-bottom:4px; }
   .range-bar-track{ position:relative;height:4px;background:var(--border);border-radius:2px; }
@@ -214,7 +210,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   footer{ text-align:center;color:var(--faint);font-size:11px;margin-top:32px;line-height:1.6; }
   @media (max-width:600px){
     .container{ padding:16px 12px 36px; }
-    table.matrix th,table.matrix td{ padding:7px 5px;font-size:12px; }
     .signal-rate{ font-size:19px; }
   }
 </style>
@@ -228,21 +223,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </header>
 
 <section>
-  <h2>Куди йти зараз</h2>
-  <div class="hero-grid" id="hero"></div>
-  <div id="hero-hints"></div>
-</section>
-
-<section>
-  <h2>Усі курси</h2>
-  <div class="card" style="padding:0;overflow:hidden;">
-    <table class="matrix" id="matrix"></table>
-  </div>
-</section>
-
-<section>
   <h2>Стан ринку (база — Monobank)</h2>
   <div class="grid-2" id="signals"></div>
+  <div class="grid-2" id="cross" style="margin-top:12px;"></div>
 </section>
 
 <section>
@@ -292,80 +275,6 @@ function fmtPct(n){ return n==null?"—":n.toFixed(0)+"%"; }
 document.getElementById("ts").textContent = "Оновлено: " + DATA.generated_at_local;
 
 {
-  const root = document.getElementById("hero");
-  const hints = document.getElementById("hero-hints");
-  function heroCard(pair, scope, tag) {
-    const bb = DATA.best_banks.find(b=>b.pair===pair);
-    const d = bb[scope];
-    let h = `<div class="card hero-card"><div class="hero-tag">${tag}</div><div class="hero-pair">${pair}</div>`;
-    if (d.best_sell) {
-      const [bank,rate]=d.best_sell;
-      const sav=d.sell_diff>0?`<div class="hero-savings">+${fmt(d.sell_diff)} vs найгірший</div>`:"";
-      h+=`<div class="hero-row"><div class="hero-label">Продати валюту</div>
-        <div class="hero-bank">${BANK_LABEL[bank]} <span class="rate">@ ${fmt(rate)}</span></div>${sav}</div>`;
-    }
-    if (d.best_buy) {
-      const [bank,rate]=d.best_buy;
-      const sav=d.buy_diff>0?`<div class="hero-savings">−${fmt(d.buy_diff)} vs найгірший</div>`:"";
-      h+=`<div class="hero-row"><div class="hero-label">Купити валюту</div>
-        <div class="hero-bank">${BANK_LABEL[bank]} <span class="rate">@ ${fmt(rate)}</span></div>${sav}</div>`;
-    }
-    return h+`</div>`;
-  }
-  let html="";
-  html+=heroCard("USD/UAH","my","USD · мої банки");
-  html+=heroCard("USD/UAH","all","USD · усі банки");
-  html+=heroCard("EUR/UAH","my","EUR · мої банки");
-  html+=heroCard("EUR/UAH","all","EUR · усі банки");
-  root.innerHTML = html;
-
-  let hintHtml="";
-  for (const bb of DATA.best_banks) {
-    const mb=bb.my.best_buy, ab=bb.all.best_buy;
-    if (mb && ab && ab[0]!==mb[0] && ab[1]<mb[1]) {
-      const diff=(mb[1]-ab[1]).toFixed(4);
-      hintHtml+=`<div class="hero-hint">💡 ${bb.pair}: ${BANK_LABEL[ab[0]]} продає валюту на ${diff} дешевше за твої банки — варто розглянути картку</div>`;
-    }
-  }
-  hints.innerHTML = hintHtml;
-}
-
-{
-  const table=document.getElementById("matrix");
-  const pairs=["USD/UAH","EUR/UAH"];
-  const bestBuy={},bestSell={};
-  for (const pair of pairs){
-    const m=DATA.matrix[pair]; let mb=-Infinity,ms=Infinity;
-    for (const s of Object.keys(m)){ if(m[s].buy!=null)mb=Math.max(mb,m[s].buy); if(m[s].sell!=null)ms=Math.min(ms,m[s].sell); }
-    bestBuy[pair]=mb; bestSell[pair]=ms;
-  }
-  let html=`<thead><tr><th>Банк</th>
-    <th colspan="2" class="pair-head usd-col" style="text-align:center;">USD/UAH<span class="sub">buy &middot; sell</span></th>
-    <th colspan="2" class="pair-head eur-col" style="text-align:center;">EUR/UAH<span class="sub">buy &middot; sell</span></th>
-    </tr></thead><tbody>`;
-  function row(src,isNew){
-    let h=`<tr class="${isNew?'new-bank':''}"><td class="bank-name">${BANK_LABEL[src]}</td>`;
-    const cu=DATA.matrix["USD/UAH"][src]||{};
-    h+=`<td class="num usd-col ${cu.buy===bestBuy["USD/UAH"]?'best':''}">${fmt(cu.buy)}</td>`;
-    h+=`<td class="num usd-col ${cu.sell===bestSell["USD/UAH"]?'best':''}">${fmt(cu.sell)}</td>`;
-    const ce=DATA.matrix["EUR/UAH"][src]||{};
-    h+=`<td class="num eur-col ${ce.buy===bestBuy["EUR/UAH"]?'best':''}">${fmt(ce.buy)}</td>`;
-    h+=`<td class="num eur-col ${ce.sell===bestSell["EUR/UAH"]?'best':''}">${fmt(ce.sell)}</td>`;
-    return h+`</tr>`;
-  }
-  for (const src of MY) html+=row(src,false);
-  html+=`<tr class="sep-row"><td colspan="5">Інші банки (для порівняння)</td></tr>`;
-  for (const src of NEW) html+=row(src,true);
-  if (DATA.matrix["EUR/USD"] && DATA.matrix["EUR/USD"].monobank){
-    const m=DATA.matrix["EUR/USD"].monobank;
-    html+=`<tr><td colspan="5" style="font-size:11px;color:var(--muted);text-align:center;background:var(--neutral-bg);">
-      EUR/USD у Mono: ${fmt(m.buy)} / ${fmt(m.sell)} <span style="color:var(--faint)">(для прямого обміну USD&rarr;EUR)</span></td></tr>`;
-  }
-  html+=`</tbody>`;
-  table.innerHTML=html;
-}
-
-{
   const root=document.getElementById("signals");
   const STATUS={ sell_fx:"Можна продавати",buy_fx:"Можна купувати",hold:"Чекати",insufficient_data:"Мало даних" };
   for (const s of DATA.signals){
@@ -382,6 +291,41 @@ document.getElementById("ts").textContent = "Оновлено: " + DATA.generate
       <div class="range-bar-caption">Поточний курс у ${fmtPct(pct)}-перцентилі місячного діапазону</div>`}`;
     root.appendChild(card);
   }
+}
+
+{
+  const root=document.getElementById("cross");
+  const X=DATA.cross;
+  const VERDICT={ good:"Вигідний момент",neutral:"Середній курс",bad:"Невигідно, краще зачекати",insufficient_data:"Мало даних" };
+  function card(dir){
+    const isBuy=dir==="usd_to_eur";
+    const d=X[dir];
+    const title=isBuy?"USD → EUR":"EUR → USD";
+    const hint=isBuy?"маєш $, потрібні €":"маєш €, потрібні $";
+    const sym=isBuy?"€":"$", per=isBuy?"за $1000":"за €1000";
+    const best=(d.via_uah!=null&&d.via_uah>d.direct)?"via":"direct";
+    const bestVal=best==="via"?d.via_uah:d.direct;
+    const diff=d.via_uah==null?null:Math.abs(d.direct-d.via_uah);
+    const t=d.timing;
+    let methods=`<p>Напряму в Mono (EUR/USD): <span class="${best==="direct"?"best":""}">${sym}${fmt(d.direct,2)}</span></p>`;
+    if(d.via_uah!=null) methods+=`<p>Через гривню в Mono: <span class="${best==="via"?"best":""}">${sym}${fmt(d.via_uah,2)}</span></p>`;
+    if(diff!=null&&diff>=0.005) methods+=`<p>${best==="direct"?"Напряму":"Через гривню"} вигідніше на ${sym}${fmt(diff,2)}.</p>`;
+    else if(diff!=null) methods+=`<p>Напряму і через гривню виходить практично однаково.</p>`;
+    let bar="";
+    if(t.verdict!=="insufficient_data"){
+      bar=`<div class="range-bar-labels"><span>мін ${fmt(t.lo)}</span><span>макс ${fmt(t.hi)}</span></div>
+        <div class="range-bar-track"><div class="range-bar-dot" style="left:${t.pct}%;"></div></div>
+        <div class="range-bar-caption">1 € = $${fmt(t.current)} · ${fmtPct(t.pct)}-перцентиль за 30 днів
+        (${isBuy?"нижче — дешевше купувати €":"вище — вигідніше продавати €"})</div>`;
+    }
+    const el=document.createElement("div"); el.className="card";
+    el.innerHTML=`<div class="signal-pair">${title} <span style="font-weight:400;color:var(--faint);letter-spacing:0;">· ${hint}</span></div>
+      <div class="signal-rate">${sym}${fmt(bestVal,2)} <span class="per">${per}</span></div>
+      <div class="signal-status status-${t.verdict}">${VERDICT[t.verdict]}</div>
+      <div class="signal-note">${methods}</div>${bar}`;
+    return el;
+  }
+  if(X&&X.available){ root.appendChild(card("usd_to_eur")); root.appendChild(card("eur_to_usd")); }
 }
 
 let currentDays=30;
